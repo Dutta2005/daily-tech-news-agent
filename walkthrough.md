@@ -96,26 +96,19 @@ If the runner stops after Resend accepts the request, the lease eventually expir
 
 ### 3.2 News Fetcher — [newsFetcher.js](src/services/newsFetcher.js)
 
-**Role**: Aggregates articles from three heterogeneous data sources.
+### Sources
 
-#### Data Sources
+| Source | How it is fetched | Source deadline |
+| --- | --- | --- |
+| TechCrunch, The Verge, and Ars Technica | Parallel RSS requests with XML parsing | 12 seconds per feed |
+| Hacker News | Top 60 story IDs from Firebase with up to 20 active item requests | 15 seconds |
+| GitHub Trending | HTML fetch and extraction of up to 25 repositories | 12 seconds |
 
-| Source                              | Method                                                                                                                           | API / Protocol           | Articles per run |
-| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------ | ---------------- |
-| TechCrunch, The Verge, Ars Technica | [fetchRSSFeeds()](src/services/newsFetcher.js#L82-L92)         | RSS/XML via `rss-parser` | ~40–60           |
-| Hacker News                         | [fetchHackerNews()](src/services/newsFetcher.js#L112-L145)     | Firebase REST API        | ~40–60           |
-| GitHub Trending                     | [fetchGitHubTrending()](src/services/newsFetcher.js#L148-L197) | HTML scraping (regex)    | ~20–25           |
+Each HTTP request has a five-second timeout. Requests for each RSS feed, the Hacker News ID list, and GitHub Trending can retry once after a network error, HTTP 408 or 429, or a server error. Retry waits and requests share the source's deadline.
 
-**Key design decisions**:
+Hacker News fills each free request slot immediately and returns the stories collected before its deadline. Other source failures contribute an empty result, allowing successful sources to feed the digest. Logs report duration, article count, and whether a source hit its deadline. Hacker News also logs item request counts and HTTP failures.
 
-- **`Promise.allSettled`** (not `Promise.all`): If one source fails (e.g., GitHub rate-limits you), the other two still succeed. The agent logs the failure and continues with partial data. This is used at [line 58](src/services/newsFetcher.js#L58).
-- **[normalizeArticle()](src/services/newsFetcher.js#L17-L26)**: Every source returns different shapes. This function unifies them into `{ title, link, description, source, publishedAt, hnScore }`.
-- **[isRecent()](src/services/newsFetcher.js#L28-L32)**: Filters articles older than `MAX_ARTICLE_AGE_HOURS` (default 25h) to keep the digest fresh. Returns `true` for articles without a date (GitHub Trending has no timestamp).
-- **[batchFetch()](src/services/newsFetcher.js#L46-L54)**: Fetches HN stories in batches of 20 to avoid overwhelming the Firebase API with 60 concurrent requests.
-- **[stripHtml()](src/services/newsFetcher.js#L34-L44)**: Simple regex-based HTML sanitizer for RSS content snippets and HN text. No external dependency needed for this lightweight use case.
-- **`AbortSignal.timeout()`**: Every HTTP call has a timeout (5–10 seconds) to prevent the worker from hanging.
-
-**Interview talking point**: _"I chose HTML scraping for GitHub Trending because there's no official API for trending repos. The regex is fragile — if GitHub changes their markup it breaks — but it's acceptable for a daily digest where a missed source just means fewer articles, not a crash, thanks to `Promise.allSettled`."_
+RSS and Hacker News articles are filtered against `MAX_ARTICLE_AGE_HOURS`, which defaults to 25 hours. GitHub Trending repositories have no publication date and are included without an age check.
 
 ---
 
@@ -200,7 +193,7 @@ Preparation stores the sender, recipient, UTC-dated subject, HTML, and plain tex
 
 - Generic [withRetry(fn, opts)](src/utils/retry.js#L3-L22) wrapper with **exponential backoff**. The delay doubles after each failed attempt until the configured attempt limit.
 - Logs each retry attempt with the error message.
-- Used for RSS, Hacker News, and GitHub Trending fetches.
+- Used for RSS feeds, the Hacker News ID list, and GitHub Trending. The source deadline cancels any pending retry wait.
 
 #### [env.js](src/utils/env.js)
 
@@ -238,9 +231,9 @@ The SDK provides a **unified interface** across providers. Switching from Gemini
 
 Hashing the trimmed, lowercased URL produces a fixed-width lookup key. URLs with different tracking parameters or trailing slashes still hash differently. Different paths that vary only by case can share a hash under the current normalization.
 
-### Why use `Promise.allSettled` for sources?
+### How does ingestion handle slow or failed sources?
 
-A failed source can be logged while successful sources still contribute articles. The worker waits for every source to finish, so the slowest source can delay preparation.
+The worker starts all sources in parallel and logs failures independently. Each source deadline bounds how long ingestion waits for that source, including its retries.
 
 ### Why use a Postgres outbox?
 
@@ -291,7 +284,7 @@ Preparation can commit a complete digest before contacting Resend. A retry can t
 | `@ai-sdk/google`              | ^3.0.80  | Gemini provider for Vercel AI SDK           |
 | `@openrouter/ai-sdk-provider` | ^2.9.0   | OpenRouter provider for Vercel AI SDK       |
 | `rss-parser`                  | ^3.13.0  | Parse RSS/Atom XML feeds                    |
-| `node-fetch`                  | ^3.3.2   | HTTP client for HN API and GitHub scraping  |
+| `fetch`                       | Built in | HTTP client for RSS, Hacker News, and GitHub Trending |
 | `pg`                          | ^8.21.0  | PostgreSQL client (connection pooling)      |
 | `resend`                      | ^6.12.4  | Transactional email API                     |
 | `dotenv`                      | ^17.4.2  | Load `.env` into `process.env`              |

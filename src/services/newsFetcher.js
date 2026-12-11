@@ -3,7 +3,12 @@ import logger from '../utils/logger.js';
 import { withRetry } from '../utils/retry.js';
 import { MAX_ARTICLE_AGE_HOURS } from '../utils/env.js';
 
-const parser = new Parser({ timeout: 10000, headers: { 'User-Agent': 'DailyTechNewsAgent/1.0' } });
+const parser = new Parser();
+const USER_AGENT = 'DailyTechNewsAgent/1.0';
+const SOURCE_DEADLINE_MS = 12_000;
+const HN_DEADLINE_MS = 15_000;
+const REQUEST_TIMEOUT_MS = 5_000;
+const HN_CONCURRENCY = 20;
 
 const MAX_AGE_HOURS = Number(MAX_ARTICLE_AGE_HOURS) || 25;
 
@@ -43,58 +48,70 @@ function stripHtml(html) {
         .trim();
 }
 
-async function batchFetch(items, batchSize, fetchFn) {
-    const results = [];
-    for (let i = 0; i < items.length; i += batchSize) {
-        const batch = items.slice(i, i + batchSize);
-        const settled = await Promise.allSettled(batch.map(fetchFn));
-        results.push(...settled.filter((r) => r.status === 'fulfilled').map((r) => r.value));
+async function fetchResponse(url, sourceSignal, headers) {
+    const response = await fetch(url, {
+        headers,
+        signal: AbortSignal.any([sourceSignal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
+    });
+    if (!response.ok) {
+        await response.body?.cancel();
+        throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
     }
-    return results;
+    return response;
 }
 
+function retrySourceRequest(fn, signal, label) {
+    return withRetry(fn, {
+        attempts: 2,
+        signal,
+        label,
+        shouldRetry: (err) => !err.status || err.status === 408 || err.status === 429 || err.status >= 500,
+    });
+}
+
+async function fetchSource(source, deadlineMs, loadArticles) {
+    const startedAt = Date.now();
+    const signal = AbortSignal.timeout(deadlineMs);
+    try {
+        const articles = await loadArticles(signal);
+        logger.info('[fetcher] Source completed', {
+            source,
+            durationMs: Date.now() - startedAt,
+            articles: articles.length,
+            deadlineExceeded: signal.aborted,
+        });
+        return articles;
+    } catch (error) {
+        logger.warn('[fetcher] Source failed', {
+            source,
+            durationMs: Date.now() - startedAt,
+            articles: 0,
+            deadlineExceeded: signal.aborted,
+            status: error.status,
+            error: error.message,
+        });
+        return [];
+    }
+}
 
 export async function fetchAllNews() {
-    const [rssArticles, hnArticles, githubArticles] = await Promise.allSettled([
-        fetchRSSFeeds(),
-        fetchHackerNews(),
-        fetchGitHubTrending(),
+    const results = await Promise.all([
+        ...RSS_SOURCES.map((feed) =>
+            fetchSource(feed.name, SOURCE_DEADLINE_MS, (signal) => fetchSingleRSS(feed, signal))
+        ),
+        fetchSource('Hacker News', HN_DEADLINE_MS, fetchHackerNews),
+        fetchSource('GitHub Trending', SOURCE_DEADLINE_MS, fetchGitHubTrending),
     ]);
-
-    const results = [];
-
-    for (const [label, settled] of [
-        ['RSS', rssArticles],
-        ['HackerNews', hnArticles],
-        ['GitHub Trending', githubArticles],
-    ]) {
-        if (settled.status === 'fulfilled') {
-            results.push(...settled.value);
-            logger.info(`[fetcher] ${label}: ${settled.value.length} articles`);
-        } else {
-            logger.error(`[fetcher] ${label} failed`, { error: settled.reason?.message });
-        }
-    }
-
-    return results;
+    return results.flat();
 }
 
-async function fetchRSSFeeds() {
-    const results = await Promise.allSettled(RSS_SOURCES.map(fetchSingleRSS));
-    const articles = [];
-
-    for (const r of results) {
-        if (r.status === 'fulfilled') articles.push(...r.value);
-        else logger.warn('[fetcher] RSS source failed', { error: r.reason?.message });
-    }
-
-    return articles;
-}
-
-async function fetchSingleRSS({ name, url }) {
-    return withRetry(
+async function fetchSingleRSS({ name, url }, signal) {
+    return retrySourceRequest(
         async () => {
-            const feed = await parser.parseURL(url);
+            const response = await fetchResponse(url, signal, { 'User-Agent': USER_AGENT });
+            const body = await response.text();
+            signal.throwIfAborted();
+            const feed = await parser.parseString(body);
             return feed.items
                 .filter((item) => isRecent(item.pubDate || item.isoDate))
                 .map((item) => normalizeArticle({
@@ -105,57 +122,69 @@ async function fetchSingleRSS({ name, url }) {
                     publishedAt: item.pubDate || item.isoDate,
                 }));
         },
-        { attempts: 3, baseDelayMs: 1000, label: `RSS:${name}` }
+        signal,
+        `RSS:${name}`
     );
 }
 
-async function fetchHackerNews() {
-    return withRetry(
+async function fetchHackerNews(signal) {
+    const ids = await retrySourceRequest(
         async () => {
-            const { default: fetch } = await import('node-fetch');
-
-            const idsRes = await fetch('https://hacker-news.firebaseio.com/v0/topstories.json', {
-                signal: AbortSignal.timeout(8000),
-            });
-            const ids = (await idsRes.json()).slice(0, 60);
-
-            const stories = await batchFetch(ids, 20, async (id) => {
-                const r = await fetch(`https://hacker-news.firebaseio.com/v0/item/${id}.json`, {
-                    signal: AbortSignal.timeout(5000),
-                });
-                return r.json();
-            });
-
-            return stories
-                .filter((s) => s && s.url && s.type === 'story' && isRecent(s.time * 1000))
-                .map((s) =>
-                    normalizeArticle({
-                        title: s.title?.trim() ?? 'Untitled',
-                        link: s.url,
-                        description: s.text
-                            ? stripHtml(s.text).slice(0, 300)
-                            : `${s.score} points · ${s.descendants ?? 0} comments on Hacker News`,
-                        source: 'Hacker News',
-                        publishedAt: new Date(s.time * 1000).toISOString(),
-                        hnScore: s.score,
-                    })
-                );
+            const response = await fetchResponse('https://hacker-news.firebaseio.com/v0/topstories.json', signal);
+            const topStories = await response.json();
+            if (!Array.isArray(topStories)) throw new Error('Hacker News returned an invalid story list');
+            return topStories.slice(0, 60);
         },
-        { attempts: 3, baseDelayMs: 2000, label: 'HackerNews' }
+        signal,
+        'Hacker News top stories'
     );
+
+    const stories = [];
+    const httpFailures = {};
+    let failed = 0;
+    let started = 0;
+    // Each worker takes another ID as soon as its current request settles.
+    async function fetchStories() {
+        while (!signal.aborted && started < ids.length) {
+            const index = started++;
+            try {
+                const response = await fetchResponse(
+                    `https://hacker-news.firebaseio.com/v0/item/${ids[index]}.json`, signal
+                );
+                stories[index] = await response.json();
+            } catch (error) {
+                failed++;
+                if (error.status) httpFailures[error.status] = (httpFailures[error.status] ?? 0) + 1;
+            }
+        }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(HN_CONCURRENCY, ids.length) }, fetchStories));
+    logger.info('[fetcher] Hacker News item requests', { total: ids.length, started, failed, httpFailures });
+
+    return stories
+        .filter((story) => story?.url && story.type === 'story' && isRecent(story.time * 1000))
+        .map((story) => normalizeArticle({
+            title: story.title?.trim() ?? 'Untitled',
+            link: story.url,
+            description: story.text
+                ? stripHtml(story.text).slice(0, 300)
+                : `${story.score} points · ${story.descendants ?? 0} comments on Hacker News`,
+            source: 'Hacker News',
+            publishedAt: new Date(story.time * 1000).toISOString(),
+            hnScore: story.score,
+        }));
 }
 
-async function fetchGitHubTrending() {
-    return withRetry(
+async function fetchGitHubTrending(signal) {
+    return retrySourceRequest(
         async () => {
-            const { default: fetch } = await import('node-fetch');
-            const res = await fetch('https://github.com/trending?since=daily', {
-                headers: { 'User-Agent': 'DailyTechNewsAgent/1.0', Accept: 'text/html' },
-                signal: AbortSignal.timeout(10_000),
+            const res = await fetchResponse('https://github.com/trending?since=daily', signal, {
+                'User-Agent': USER_AGENT,
+                Accept: 'text/html',
             });
-
-            if (!res.ok) throw new Error(`GitHub Trending returned ${res.status}`);
             const html = await res.text();
+            signal.throwIfAborted();
 
             const articlePattern = /<article class="Box-row">([\s\S]*?)<\/article>/g;
 
@@ -192,6 +221,7 @@ async function fetchGitHubTrending() {
 
             return repos;
         },
-        { attempts: 3, baseDelayMs: 2000, label: 'GitHub' }
+        signal,
+        'GitHub Trending'
     );
 }
