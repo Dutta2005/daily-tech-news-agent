@@ -67,6 +67,13 @@ export async function initDB() {
 
     CREATE INDEX IF NOT EXISTS idx_digest_outbox_pending
       ON digest_outbox (next_attempt_at) WHERE status = 'pending';
+
+    CREATE TABLE IF NOT EXISTS digest_no_news (
+      digest_date DATE NOT NULL,
+      destination TEXT NOT NULL,
+      recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (digest_date, destination)
+    );
   `);
     logger.info('[db] Schema initialized');
 }
@@ -119,6 +126,28 @@ export async function findDigestStatus(digestDate, destination) {
         [digestDate, destination]
     );
     return rows[0]?.status;
+}
+
+export async function recordNoNews(digestDate, destination) {
+    const db = await getPool();
+    await db.query(
+        `INSERT INTO digest_no_news (digest_date, destination)
+         VALUES ($1, $2) ON CONFLICT (digest_date, destination) DO NOTHING`,
+        [digestDate, destination]
+    );
+}
+
+export async function findDigestOutcome(digestDate, destination) {
+    const db = await getPool();
+    const { rows } = await db.query(
+        `SELECT COALESCE(outbox.status, CASE WHEN no_news.recorded_at IS NOT NULL THEN 'no_news' END) AS status,
+                CASE WHEN outbox.id IS NOT NULL THEN outbox.accepted_at ELSE no_news.recorded_at END AS completed_at
+         FROM (VALUES ($1::date, $2::text)) AS expected(digest_date, destination)
+         LEFT JOIN digest_outbox AS outbox USING (digest_date, destination)
+         LEFT JOIN digest_no_news AS no_news USING (digest_date, destination)`,
+        [digestDate, destination]
+    );
+    return rows[0];
 }
 
 export async function expirePendingDigests() {

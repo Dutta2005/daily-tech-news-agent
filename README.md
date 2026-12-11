@@ -126,10 +126,13 @@ Go to **Settings → Secrets and variables → Actions → New repository secret
 
 The workflow prepares the digest daily at **07:11 UTC** and dispatches it immediately. A recovery run at minute **41** of each hour retries pending deliveries. To change the daily schedule, update both its cron entry and the prepare step's condition in `.github/workflows/cron.yml`.
 
+The **Daily Digest Monitor** runs at **08:26 UTC (1:56 p.m. IST)** after the first scheduled recovery. It checks Neon for an on-time Resend acceptance or a recorded day with no new articles. If neither outcome was recorded by the deadline, the monitor run fails. GitHub uses the scheduled workflow's associated account and its Actions notification settings. [GitHub Actions notification settings](https://docs.github.com/en/subscriptions-and-notifications/how-tos/managing-github-actions-notifications)
+
 ### Manual Trigger
 
 You can trigger the agent manually from **Actions → Daily Tech News Agent → Run workflow**.
 Preparation is limited to one digest per UTC date and destination. For delivery recovery alone, run `node src/worker.js --dispatch-only`.
+To check today's outcome after the deadline, run the **Daily Digest Monitor** workflow manually or run `node src/worker.js --check-delivery` with `DB_URL` and `EMAIL_TO`.
 
 ---
 

@@ -77,7 +77,7 @@ flowchart TB
     review --> outbox
 ```
 
-The diagram follows a run with fresh candidates. If every valid article is already accounted for, preparation finishes without creating a digest. If all sources yield zero usable articles, preparation fails. GitHub Actions can still dispatch previously queued digests in either case.
+The diagram follows a run with fresh candidates. If every valid article is already accounted for, preparation records a no-news outcome in Neon. If all sources yield zero usable articles, preparation fails. GitHub Actions can still dispatch previously queued digests in either case.
 
 If the runner stops after Resend accepts the request, the lease eventually expires. A later dispatch uses the original payload and idempotency key. After 23 hours from the first attempt, an unresolved digest moves to `needs_review` so it can be reconciled before replay. Resend retains idempotency keys for 24 hours. [Resend idempotency docs](https://resend.com/docs/dashboard/emails/idempotency-keys)
 
@@ -89,7 +89,7 @@ If the runner stops after Resend accepts the request, the lease eventually expir
 
 - **Preparation** checks for an existing digest by UTC date and destination. It validates HTTP(S) links, deduplicates candidates within the run, and checks article history before ranking.
 - **Dispatch** processes up to ten pending digests per invocation. Failed sends are deferred for at least 15 minutes, with the next opportunity coming from the recovery schedule or a manual run.
-- **Execution modes** include `--prepare-only`, `--dispatch-only`, and the default local run, which does both. Each mode closes the Neon connection pool on exit.
+- **Execution modes** include `--prepare-only`, `--dispatch-only`, `--check-delivery`, and the default local run, which prepares and dispatches. Each mode closes the Neon connection pool on exit.
 - **Observability** includes database startup and ingestion timings, preparation counts, and delivery outcomes. A fatal error makes the CLI exit with a nonzero status.
 
 ---
@@ -148,12 +148,13 @@ The model call has a 30-second deadline, one retry, and a 2,000-token output lim
 
 ### 3.5 Database Service — [dbService.js](src/db/dbService.js)
 
-The worker initializes both PostgreSQL tables on Neon at startup.
+The worker initializes these PostgreSQL tables on Neon at startup.
 
 | Table | What it stores |
 | --- | --- |
 | `articles` | Article metadata and link hashes for digests accepted by Resend |
 | `digest_outbox` | The rendered email, selected article records and hashes, and delivery state for each digest |
+| `digest_no_news` | The first time preparation found no new articles for a UTC date and destination |
 
 - **Digest uniqueness** comes from the constraint on `(digest_date, destination)`. A concurrent preparation attempt can only insert one row for that date and destination.
 - **Article deduplication** uses a bulk lookup against accepted article history and articles held by `pending` or `needs_review` digests. The current hash normalizes URLs by trimming and lowercasing them.
@@ -206,6 +207,7 @@ Preparation stores the sender, recipient, UTC-dated subject, HTML, and plain tex
 
 - **Daily preparation** runs at 07:11 UTC (12:41 p.m. IST) and dispatches pending digests afterward.
 - **Hourly recovery** runs at minute 41 and dispatches saved digests without calling news sources or the model.
+- **Deadline monitoring** runs in a separate workflow at 08:26 UTC (1:56 p.m. IST). It fails if Neon has neither an on-time Resend acceptance nor an on-time no-news record for that date and destination. Pending outbox entries remain eligible for hourly recovery. GitHub Actions notifications follow the account's notification settings. [Monitor workflow](.github/workflows/digest-monitor.yml)
 - **Manual runs** prepare the current UTC day's digest if needed and dispatch pending work.
 - **Runner configuration** uses Node.js 20, `npm ci --production`, and a 10-minute job timeout. The preparation step receives the AI configuration and the dispatch step receives the Resend API key. Both use the Neon connection string.
 

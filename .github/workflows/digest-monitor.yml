@@ -1,0 +1,27 @@
+name: Daily Digest Monitor
+
+on:
+  schedule:
+    - cron: "26 8 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-delivery:
+    name: Check daily digest deadline
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - run: npm ci --omit=dev
+      - name: Check recorded digest outcome in Neon
+        env:
+          DB_URL: ${{ secrets.DB_URL }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+        run: node src/worker.js --check-delivery

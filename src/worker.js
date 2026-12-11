@@ -3,6 +3,7 @@ import logger from './utils/logger.js';
 import {
     initDB, closeDB, filterUnseen, findDigestStatus, enqueueDigest,
     expirePendingDigests, claimDigest, deferDigest, acceptDigest,
+    recordNoNews, findDigestOutcome,
 } from './db/dbService.js';
 import { fetchAllNews } from './services/newsFetcher.js';
 import { summarizeAndFilter } from './services/aiService.js';
@@ -10,9 +11,16 @@ import { formatEmail } from './services/formatter.js';
 import { buildEmailPayload, sendEmail } from './services/emailService.js';
 import { rankArticles } from './utils/scorer.js';
 
-async function prepareDigest(digestDate) {
+const DELIVERY_DEADLINE_UTC = '08:26:00Z';
+
+function getDestination() {
     const destination = process.env.EMAIL_TO?.trim();
     if (!destination) throw new Error('Missing required environment variable: EMAIL_TO');
+    return destination;
+}
+
+async function prepareDigest(digestDate) {
+    const destination = getDestination();
 
     const existingStatus = await findDigestStatus(digestDate, destination);
     if (existingStatus) {
@@ -41,6 +49,7 @@ async function prepareDigest(digestDate) {
     const unseenLinks = await filterUnseen(candidates.map((article) => article.link));
     const fresh = candidates.filter((article) => unseenLinks.has(article.link));
     if (!fresh.length) {
+        await recordNoNews(digestDate, destination);
         logger.info('[worker] No new articles for digest', { digestDate });
         return;
     }
@@ -49,6 +58,23 @@ async function prepareDigest(digestDate) {
     const payload = buildEmailPayload(formatEmail(articles, digestDate), digestDate);
     const enqueued = await enqueueDigest(digestDate, payload, articles);
     logger.info('[worker] Digest preparation complete', { digestDate, enqueued, articles: articles.length });
+}
+
+async function checkDelivery(digestDate, startedAt) {
+    const deadline = new Date(`${digestDate}T${DELIVERY_DEADLINE_UTC}`);
+    if (startedAt < deadline.getTime()) {
+        logger.info('[monitor] Digest deadline has not passed', { digestDate, deadline });
+        return;
+    }
+
+    const { status, completed_at: completedAt } = await findDigestOutcome(digestDate, getDestination());
+    if (completedAt && completedAt <= deadline) {
+        logger.info('[monitor] Digest outcome recorded by the deadline', { digestDate, status, completedAt });
+        return;
+    }
+
+    const result = completedAt ? `${status} at ${completedAt.toISOString()}, after the deadline` : status ?? 'missing';
+    throw new Error(`Daily digest ${digestDate} missed its ${DELIVERY_DEADLINE_UTC} deadline (${result})`);
 }
 
 async function dispatchDigests() {
@@ -82,13 +108,15 @@ export async function runAgent(mode = 'all') {
     const digestDate = new Date(startedAt).toISOString().slice(0, 10);
     try {
         if (!process.env.DB_URL) throw new Error('Missing required environment variable: DB_URL');
-        if (mode !== '--prepare-only' && !process.env.RESEND_API_KEY) {
+        if ((mode === 'all' || mode === '--dispatch-only') && !process.env.RESEND_API_KEY) {
             throw new Error('Missing required environment variable: RESEND_API_KEY');
         }
         const dbStartedAt = Date.now();
         await initDB();
         logger.info('[worker] Database ready', { durationMs: Date.now() - dbStartedAt });
-        if (mode === '--dispatch-only') {
+        if (mode === '--check-delivery') {
+            await checkDelivery(digestDate, startedAt);
+        } else if (mode === '--dispatch-only') {
             await dispatchDigests();
         } else {
             try {
@@ -105,7 +133,7 @@ export async function runAgent(mode = 'all') {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
     const mode = process.argv[2] ?? 'all';
-    if (!['all', '--prepare-only', '--dispatch-only'].includes(mode)) {
+    if (!['all', '--prepare-only', '--dispatch-only', '--check-delivery'].includes(mode)) {
         logger.error('[worker] Unknown mode', { mode });
         process.exitCode = 1;
     } else {
