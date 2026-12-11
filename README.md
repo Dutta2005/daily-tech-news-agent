@@ -12,7 +12,7 @@ An automated AI-powered agent that fetches, filters, and summarizes the top tech
 daily-tech-news-agent/
 ├── .github/
 │   └── workflows/
-│       └── cron.yml          # GitHub Actions — runs daily at 07:00 UTC
+│       └── cron.yml          # Daily digest and hourly delivery recovery
 ├── src/
 │   ├── db/
 │   │   └── dbService.js      # NeonDB/PostgreSQL — deduplication + persistence
@@ -119,43 +119,36 @@ Go to **Settings → Secrets and variables → Actions → New repository secret
 
 | Variable                | Default | Description                |
 | ----------------------- | ------- | -------------------------- |
-| `TOP_ARTICLES_COUNT`    | `8`     | Number of stories in email |
+| `TOP_ARTICLES_COUNT`    | `10`    | Number of stories in email |
 | `MAX_ARTICLE_AGE_HOURS` | `25`    | Max article age to include |
 
 ### Schedule
 
-The workflow runs at **07:00 UTC daily**. To change the time, edit `.github/workflows/cron.yml`:
-
-```yaml
-# Runs at 08:30 UTC (example)
-- cron: "30 8 * * *"
-```
-
-Use [crontab.guru](https://crontab.guru) to build your schedule.
+The workflow prepares the digest daily at **07:11 UTC** and dispatches it immediately. A recovery run at minute **41** of each hour retries pending deliveries. To change the daily schedule, update both its cron entry and the prepare step's condition in `.github/workflows/cron.yml`.
 
 ### Manual Trigger
 
 You can trigger the agent manually from **Actions → Daily Tech News Agent → Run workflow**.
+Preparation is limited to one digest per UTC date and destination. For delivery recovery alone, run `node src/worker.js --dispatch-only`.
 
 ---
 
 ## Architecture Flow
 
 ```
-GitHub Actions (cron)
-        │
-        ▼
-   runAgent() — worker.js
-        │
-        ├─ 1. initDB()           → Create table if not exists
-        ├─ 2. fetchAllNews()     → TechCrunch RSS + HN API + Reddit API (parallel)
-        ├─ 3. filterUnseen()     → Remove already-sent articles via DB hash lookup
-        ├─ 4. rankArticles()     → Score by keyword relevance + recency + HN score
-        ├─ 5. summarizeAndFilter() → AI selects top N, writes 2–3 line summaries
-        ├─ 6. formatEmail()      → Build HTML + plaintext email
-        ├─ 7. sendEmail()        → Resend API
-        └─ 8. markAsSent()       → Store article links/hashes in DB
+Daily preparation
+  Fetch RSS, Hacker News, and GitHub Trending
+    → Deduplicate and rank articles
+    → Summarize with AI or fall back to the ranked source descriptions
+    → Store the rendered email and its article list in the Neon outbox
+
+Immediate dispatch and hourly recovery
+  Claim a pending outbox row
+    → Send the saved payload to Resend with the digest ID as the idempotency key
+    → Record provider acceptance and update article history in one database operation
 ```
+
+The worker creates `digest_outbox` at startup alongside the existing article table. Outbox rows enter `needs_review` 23 hours after the first attempt if the worker still lacks a recorded acceptance. Check the Resend dashboard before replaying such a digest because Resend expires idempotency keys after 24 hours.
 
 ---
 

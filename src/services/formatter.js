@@ -1,9 +1,10 @@
-export function formatEmail(articles) {
-  const date = new Date().toLocaleDateString('en-US', {
+export function formatEmail(articles, digestDate = new Date()) {
+  const date = new Date(digestDate).toLocaleDateString('en-US', {
     weekday: 'long',
     year: 'numeric',
     month: 'long',
     day: 'numeric',
+    timeZone: 'UTC',
   });
 
   const html = `<!DOCTYPE html>
@@ -190,19 +191,20 @@ function renderArticle(article, num) {
   const escapedTitle = escapeHtml(article.title);
   const escapedSummary = escapeHtml(article.summary);
   const escapedSource = escapeHtml(article.source);
+  const escapedLink = escapeHtml(article.link);
 
   return `
       <div class="article">
         <div class="article-header">
           <span class="article-number">${num}</span>
           <span class="article-title">
-            <a href="${article.link}" target="_blank" rel="noopener noreferrer">${escapedTitle}</a>
+            <a href="${escapedLink}" target="_blank" rel="noopener noreferrer">${escapedTitle}</a>
           </span>
         </div>
         <p class="article-summary">${escapedSummary}</p>
         <div class="article-meta">
           <span class="source-badge">${escapedSource}</span>
-          <a class="read-link" href="${article.link}" target="_blank" rel="noopener noreferrer">Read article &rarr;</a>
+          <a class="read-link" href="${escapedLink}" target="_blank" rel="noopener noreferrer">Read article &rarr;</a>
         </div>
       </div>`;
 }

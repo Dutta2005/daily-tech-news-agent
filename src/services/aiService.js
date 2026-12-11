@@ -1,9 +1,9 @@
 import { generateText } from 'ai';
 import logger from '../utils/logger.js';
-import { withRetry } from '../utils/retry.js';
 import { AI_API_KEY, AI_PROVIDER, GEMINI_MODEL, OPENROUTER_MODEL, TOP_ARTICLES_COUNT } from '../utils/env.js';
 
-const TOP_N = Number(TOP_ARTICLES_COUNT) || 10;
+const configuredCount = Number(TOP_ARTICLES_COUNT);
+const TOP_N = Number.isInteger(configuredCount) && configuredCount > 0 ? configuredCount : 10;
 
 async function buildModel() {
     const provider = AI_PROVIDER?.toLowerCase() || 'gemini';
@@ -30,24 +30,30 @@ async function buildModel() {
 export async function summarizeAndFilter(articles) {
     if (!articles.length) return [];
 
-    const model = await buildModel();
-
-    const prompt = buildPrompt(articles);
-
-    const raw = await withRetry(
-        async () => {
-            const { text } = await generateText({
-                model,
-                prompt,
-                temperature: 0.3,
-                maxTokens: 2000,
-            });
-            return text;
-        },
-        { attempts: 3, baseDelayMs: 2000, label: 'AI:summarize' }
-    );
-
-    return parseAIResponse(raw, articles);
+    const startedAt = Date.now();
+    try {
+        const model = await buildModel();
+        const { text, usage } = await generateText({
+            model,
+            prompt: buildPrompt(articles),
+            temperature: 0.3,
+            maxOutputTokens: 2000,
+            maxRetries: 1,
+            abortSignal: AbortSignal.timeout(30_000),
+        });
+        const selected = parseAIResponse(text, articles);
+        logger.info('[ai] Digest curated', { durationMs: Date.now() - startedAt, usage });
+        return selected;
+    } catch (err) {
+        logger.warn('[ai] Using ranked articles', {
+            error: err.message,
+            durationMs: Date.now() - startedAt,
+        });
+        return articles.slice(0, TOP_N).map((article) => ({
+            ...article,
+            summary: article.description || 'No summary available.',
+        }));
+    }
 }
 
 function buildPrompt(articles) {
@@ -77,10 +83,7 @@ OUTPUT FORMAT (strict JSON, no markdown, no commentary outside JSON):
   "selected": [
     {
       "index": <original index from input>,
-      "title": "<keep original title>",
-      "summary": "<your 2-3 sentence summary>",
-      "link": "<keep original link>",
-      "source": "<keep original source>"
+      "summary": "<your 2-3 sentence summary>"
     }
   ]
 }
@@ -89,38 +92,18 @@ Return ONLY the JSON object. No preamble, no explanation.`;
 }
 
 function parseAIResponse(raw, originalArticles) {
-    try {
-        const cleaned = raw.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
-        const parsed = JSON.parse(cleaned);
+    const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
+    const { selected } = JSON.parse(cleaned);
+    if (!Array.isArray(selected) || !selected.length) throw new Error('AI returned no selections');
 
-        if (!Array.isArray(parsed?.selected)) {
-            throw new Error('Response missing "selected" array');
+    const indices = new Set();
+    return selected.slice(0, TOP_N).map((item) => {
+        const index = item?.index;
+        if (!Number.isInteger(index) || !originalArticles[index] || indices.has(index)
+            || typeof item.summary !== 'string' || !item.summary.trim()) {
+            throw new Error('AI returned an invalid or duplicate selection');
         }
-
-        return parsed.selected.map((item) => {
-            const original = originalArticles[item.index] ?? {};
-            return {
-                title: item.title || original.title,
-                summary: item.summary || original.description,
-                link: item.link || original.link,
-                source: item.source || original.source,
-                publishedAt: original.publishedAt,
-                score: original.score,
-            };
-        });
-    } catch (err) {
-        logger.error('[ai] Failed to parse AI response — falling back to top articles', {
-            error: err.message,
-            rawSnippet: raw.slice(0, 200),
-        });
-
-        return originalArticles.slice(0, TOP_N).map((a) => ({
-            title: a.title,
-            summary: a.description || 'No summary available.',
-            link: a.link,
-            source: a.source,
-            publishedAt: a.publishedAt,
-            score: a.score,
-        }));
-    }
+        indices.add(index);
+        return { ...originalArticles[index], summary: item.summary.trim() };
+    });
 }

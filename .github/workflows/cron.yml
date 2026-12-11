@@ -1,9 +1,9 @@
 name: Daily Tech News Agent
 
 on:
-  # Runs at 07:00 UTC every day (adjust to your timezone)
   schedule:
-    - cron: "0 7 * * *"
+    - cron: "11 7 * * *" # Prepare the daily digest
+    - cron: "41 * * * *" # Recover pending deliveries
 
   # Allow manual trigger from GitHub Actions UI (for testing)
   workflow_dispatch:
@@ -25,9 +25,11 @@ jobs:
           cache: "npm"
 
       - name: Install dependencies
+        id: install
         run: npm ci --production
 
-      - name: Run Daily Tech News Agent
+      - name: Prepare daily digest
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '11 7 * * *'
         env:
           # ── AI ──────────────────────────────────────────────────────────────
           AI_PROVIDER: ${{ secrets.AI_PROVIDER }}
@@ -36,7 +38,6 @@ jobs:
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
 
           # ── Email ────────────────────────────────────────────────────────────
-          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
 
@@ -48,7 +49,15 @@ jobs:
           MAX_ARTICLE_AGE_HOURS: ${{ vars.MAX_ARTICLE_AGE_HOURS }}
           LOG_LEVEL: info
 
-        run: node src/worker.js
+        run: node src/worker.js --prepare-only
+
+      - name: Dispatch pending digests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        env:
+          DB_URL: ${{ secrets.DB_URL }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          LOG_LEVEL: info
+        run: node src/worker.js --dispatch-only
 
       - name: Upload run log on failure
         if: failure()

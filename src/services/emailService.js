@@ -1,6 +1,5 @@
 import { Resend } from 'resend';
 import logger from '../utils/logger.js';
-import { withRetry } from '../utils/retry.js';
 import { EMAIL_FROM, RESEND_API_KEY, EMAIL_TO } from '../utils/env.js';
 
 let resend;
@@ -10,30 +9,28 @@ function getResend() {
     return resend;
 }
 
-export async function sendEmail({ html, text }) {
-    const from = EMAIL_FROM || 'onboarding@resend.dev';
-    const to = EMAIL_TO || 'duttabipul927@gmail.com';
+export function buildEmailPayload({ html, text }, digestDate) {
+    const date = new Date(digestDate).toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        timeZone: 'UTC',
+    });
+    return {
+        from: EMAIL_FROM || 'onboarding@resend.dev',
+        to: EMAIL_TO.trim(),
+        subject: `Daily Tech Brief – Top News · ${date}`,
+        html,
+        text,
+    };
+}
 
-    if (!to) throw new Error('EMAIL_TO environment variable is not set');
+export async function sendEmail(payload, digestId) {
+    const { data, error } = await getResend().emails.send(payload, {
+        idempotencyKey: `daily-tech-brief/${digestId}`,
+        signal: AbortSignal.timeout(15_000),
+    });
+    if (error || !data?.id) throw new Error(`Resend API error: ${error?.message || 'missing email ID'}`);
 
-    const subject = `Daily Tech Brief – Top News · ${new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`;
-
-    const result = await withRetry(
-        async () => {
-            const { data, error } = await getResend().emails.send({
-                from,
-                to,
-                subject,
-                html,
-                text,
-            });
-
-            if (error) throw new Error(`Resend API error: ${JSON.stringify(error)}`);
-            return data;
-        },
-        { attempts: 3, baseDelayMs: 2000, label: 'email:send' }
-    );
-
-    logger.info('[email] Sent successfully', { id: result?.id, to, subject });
-    return result;
+    logger.info('[email] Resend accepted digest', { digestId, providerId: data.id });
+    return data.id;
 }
