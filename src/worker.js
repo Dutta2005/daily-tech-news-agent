@@ -11,7 +11,8 @@ import { formatEmail } from './services/formatter.js';
 import { buildEmailPayload, sendEmail } from './services/emailService.js';
 import { rankArticles } from './utils/scorer.js';
 
-const DELIVERY_DEADLINE_UTC = '08:26:00Z';
+const DELIVERY_TARGET_UTC = '08:26:00Z';
+const DELIVERY_ALERT_CUTOFF_UTC = '17:30:00Z';
 
 function getDestination() {
     const destination = process.env.EMAIL_TO?.trim();
@@ -61,20 +62,29 @@ async function prepareDigest(digestDate) {
 }
 
 async function checkDelivery(digestDate, startedAt) {
-    const deadline = new Date(`${digestDate}T${DELIVERY_DEADLINE_UTC}`);
-    if (startedAt < deadline.getTime()) {
-        logger.info('[monitor] Digest deadline has not passed', { digestDate, deadline });
-        return;
-    }
-
+    const target = new Date(`${digestDate}T${DELIVERY_TARGET_UTC}`);
+    const cutoff = new Date(`${digestDate}T${DELIVERY_ALERT_CUTOFF_UTC}`);
     const { status, completed_at: completedAt } = await findDigestOutcome(digestDate, getDestination());
-    if (completedAt && completedAt <= deadline) {
-        logger.info('[monitor] Digest outcome recorded by the deadline', { digestDate, status, completedAt });
+
+    if (completedAt) {
+        const outcome = { digestDate, status, completedAt, target };
+        if (completedAt <= target) {
+            logger.info('[monitor] Digest outcome recorded on time', outcome);
+        } else {
+            logger.warn('[monitor] Digest outcome recorded after the target time', outcome);
+        }
         return;
     }
 
-    const result = completedAt ? `${status} at ${completedAt.toISOString()}, after the deadline` : status ?? 'missing';
-    throw new Error(`Daily digest ${digestDate} missed its ${DELIVERY_DEADLINE_UTC} deadline (${result})`);
+    const outcomeStatus = status ?? 'missing';
+    if (startedAt < cutoff.getTime()) {
+        logger.info('[monitor] Digest outcome still outstanding before the alert cutoff', {
+            digestDate, status: outcomeStatus, cutoff,
+        });
+        return;
+    }
+
+    throw new Error(`Daily digest ${digestDate} is still outstanding after the ${DELIVERY_ALERT_CUTOFF_UTC} alert cutoff (${outcomeStatus})`);
 }
 
 async function dispatchDigests() {

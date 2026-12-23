@@ -2,7 +2,7 @@ name: Daily Digest Monitor
 
 on:
   schedule:
-    - cron: "26 8 * * *"
+    - cron: "35 17 * * *" # 11:05 p.m. IST, after the 11:00 p.m. alert cutoff
   workflow_dispatch:
 
 permissions:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   check-delivery:
-    name: Check daily digest deadline
+    name: Check daily digest outcome
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
